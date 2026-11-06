@@ -898,7 +898,7 @@
   var MAX_COUNT = 9999;
   /* 剪贴板记录过期时间与分页大小：必须在 loadData() 之前声明，
     否则 loadData 内过滤时取到 undefined，导致每次打开页面清空全部记录 */
-  var CLIP_EXPIRE_MS = 7 * 24 * 3600 * 1000; /* 记录保存 7 天 */
+  var CLIP_EXPIRE_MS = 60 * 24 * 3600 * 1000; /* 记录保存 60 天 */
   var CLIP_PAGE_SIZE = 15;               /* 每页最多显示 15 条 */
   var clipPage = 0;                      /* 剪贴板记录当前页码（从 0 开始） */
 
@@ -1015,7 +1015,7 @@
 
   /* 清理过期记录，返回是否有删除 */
   /* 清理过期记录；并限制总条数——防止整包超过服务端 512KB 上限导致同步整体失败 */
-  var CLIP_KEEP_MAX = 200;          /* 最多保留 200 条 */
+  var CLIP_KEEP_MAX = 300;          /* 最多保留 300 条 */
   var CLIP_KEEP_MAX_CHARS = 120000; /* 剪贴板文本总量安全阀（约 240KB）：防止整包超过服务端 512KB 上限 */
   function pruneTombstones() {
     if (!Array.isArray(data.clipTombstones)) { data.clipTombstones = []; return false; }

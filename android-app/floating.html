@@ -421,7 +421,7 @@
   var AUTH_KEY = 'taskRecordTool.auth.v1';
   var API_BASE = 'https://task-record-api.pages.dev';
   var DAY = 86400000;
-  var CLIP_EXPIRE_MS = 7 * 24 * 3600 * 1000;
+  var CLIP_EXPIRE_MS = 60 * 24 * 3600 * 1000;
   var CLIP_PAGE_SIZE = 10;   /* 面板每页显示 10 条 */
   var clipPage = 0;          /* 当前页码（从 0 开始） */
 
@@ -485,8 +485,8 @@
   function clipFresh(c) {
     return !!c && typeof c.text === 'string' && (Date.now() - c.at) < CLIP_EXPIRE_MS;
   }
-  /* 清理过期记录；并限制总条数（与主界面/网页版一致：60 条），避免整包超过服务端 512KB 上限导致同步失败 */
-  var CLIP_KEEP_MAX = 200;          /* 最多保留 200 条 */
+  /* 清理过期记录；并限制总条数（与主界面/网页版一致：300 条），避免整包超过服务端 512KB 上限导致同步失败 */
+  var CLIP_KEEP_MAX = 300;          /* 最多保留 300 条 */
   var CLIP_KEEP_MAX_CHARS = 120000; /* 剪贴板文本总量安全阀（约 240KB）：防止整包超过服务端 512KB 上限 */
   function pruneClipboards() {
     pruneTombstones();
