@@ -1045,6 +1045,17 @@
     return data.clipboards.length !== before;
   }
 
+  /* 剪贴板按 id 合并：两侧并集、过滤墓碑、新的在前（同 id 时 a 侧优先） */
+  function mergeClipboards(a, b, tombSet) {
+    var map = {};
+    (b || []).forEach(function (c) { if (c && c.id) map[c.id] = c; });
+    (a || []).forEach(function (c) { if (c && c.id) map[c.id] = c; });
+    var tomb = tombSet || {};
+    var out = Object.keys(map).filter(function (k) { return !tomb[k]; }).map(function (k) { return map[k]; });
+    out.sort(function (x, y) { return y.at - x.at; });
+    return out.slice(0, CLIP_KEEP_MAX);
+  }
+
   function pad2(n) { return (n < 10 ? '0' : '') + n; }
 
   function hhmm(ts) {
@@ -1502,29 +1513,53 @@
 
   function pushData(quiet) {
     if (!auth || !apiConfigured()) return Promise.resolve({ ok: false, error: '未登录' });
-    return apiFetch('/api/data', {
-      method: 'PUT',
-      body: JSON.stringify({ data: data, base: auth.lastSync || null })
-    }).then(function (res) {
-      if (res.status === 401) { clearAuth('登录已失效，请重新登录'); return { ok: false, error: '登录已失效' }; }
-      return res.json().then(function (result) {
-        if (res.ok) {
-          auth.lastSync = result.updated_at;
-          saveAuth();
-          return { ok: true };
-        }
-        if (res.status === 409) {
-          /* 其他设备有新写入：拉取最新数据 */
-          return pullData(true).then(function () {
-            if (!quiet) toast('检测到其他设备的更新，已加载最新数据');
-            return { ok: false, error: '冲突' };
-          });
-        }
-        /* 其余失败（如 413 数据过大）以前被静默忽略，这里给出提示 */
-        if (!quiet) toast(result.error || '同步失败，请稍后重试');
-        return { ok: false, error: result.error || '同步失败' };
+    var localClips = (data.clipboards || []).slice(); /* 本机记录快照：409 恢复时合并回云端，避免丢刚保存的内容 */
+    function put() {
+      return apiFetch('/api/data', {
+        method: 'PUT',
+        body: JSON.stringify({ data: data, base: auth.lastSync || null })
+      }).then(function (res) {
+        if (res.status === 401) { clearAuth('登录已失效，请重新登录'); return { stopped: true }; }
+        return res.json().catch(function () { return {}; }).then(function (result) {
+          if (res.ok) {
+            auth.lastSync = result.updated_at;
+            saveAuth();
+            return { ok: true };
+          }
+          if (res.status === 409) return { conflict: true };
+          if (!quiet) toast(result.error || '同步失败（HTTP ' + res.status + '），请稍后重试');
+          return { ok: false, error: result.error || '同步失败' };
+        });
+      }, function () { return { netfail: true }; });
+    }
+    /* 409 恢复：拉云端 → 本机尚未同步成功的剪贴板记录合并回去 → 重推一次（不丢内容） */
+    function handleConflict() {
+      return pullData(true).then(function () {
+        var tombSet = {};
+        (data.clipTombstones || []).forEach(function (t) { if (t && t.id) tombSet[t.id] = 1; });
+        data.clipboards = mergeClipboards(localClips, data.clipboards, tombSet);
+        pruneClipboards();
+        save();
+        renderClipboardList();
+        return put();
       });
-    }).catch(function () { return { ok: false, error: '网络异常' }; });
+    }
+    return put().then(function (r) {
+      if (r.stopped) return { ok: false, error: '登录已失效' };
+      if (r.netfail) {
+        /* 网络失败：自动重试一次 */
+        return put().then(function (r2) {
+          if (r2.stopped) return { ok: false, error: '登录已失效' };
+          if (r2.conflict) return handleConflict();
+          return r2;
+        });
+      }
+      if (r.conflict) return handleConflict();
+      return r;
+    }).catch(function () {
+      if (!quiet) toast('网络异常，提交失败，请检查网络后重试');
+      return { ok: false, error: '网络异常' };
+    });
   }
 
   function pullData(quiet, force) {
@@ -1538,6 +1573,7 @@
           if (force || newer) {
             suppressSync = true;
             var localTomb = (data.clipTombstones || []).slice();
+            var localClips = (data.clipboards || []).slice(); /* 本机记录快照：拉取覆盖后合并回去，不丢未同步成功的记录 */
             data = result.data;
             if (!Array.isArray(data.clipTombstones)) data.clipTombstones = [];
             /* 合并墓碑：本机已删除 + 云端已删除，取并集，确保删除不「复活」 */
@@ -1548,7 +1584,7 @@
             data.clipTombstones = merged;
             var tombSet = {};
             merged.forEach(function (t) { if (t.id) tombSet[t.id] = 1; });
-            data.clipboards = (data.clipboards || []).filter(function (c) { return c && !tombSet[c.id]; });
+            data.clipboards = mergeClipboards(localClips, data.clipboards || [], tombSet);
             pruneClipboards();
             if (newer) auth.lastSync = serverAt;
             saveAuth();
