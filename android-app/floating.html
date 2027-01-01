@@ -562,14 +562,22 @@
   var clipSyncing = false;
 
   function clipSyncSince() {
+    /* 水位随 data 原子保存：列表与水位必须同批落盘，避免「列表丢了记录、水位却已推过」
+       导致增量拉取永远漏掉该记录（表现为记录闪现后又消失） */
     try {
-      var s = JSON.parse(localStorage.getItem(CLIP_SYNC_KEY) || 'null');
+      var s = data.clipSince;
       if (s && auth && s.user === auth.username) return s.since || 0;
+    } catch (e) {}
+    /* 兼容旧版独立 key 存储（升级过渡期） */
+    try {
+      var o = JSON.parse(localStorage.getItem(CLIP_SYNC_KEY) || 'null');
+      if (o && auth && o.user === auth.username) return o.since || 0;
     } catch (e) {}
     return 0;
   }
   function clipSyncSaveSince(since) {
-    try { localStorage.setItem(CLIP_SYNC_KEY, JSON.stringify({ user: auth ? auth.username : null, since: since })); } catch (e) {}
+    data.clipSince = { user: auth ? auth.username : null, since: since };
+    writeLocal();
   }
   function clipOutbox() { if (!Array.isArray(data.clipOutbox)) data.clipOutbox = []; return data.clipOutbox; }
   function clipDelOutbox() { if (!Array.isArray(data.clipDelOutbox)) data.clipDelOutbox = []; return data.clipDelOutbox; }
@@ -643,10 +651,11 @@
     });
   }
 
-  /* 增量拉取：主界面/其他设备新增/删除的记录（since 为服务端时钟水位） */
-  function pullClips(quiet) {
+  /* 增量拉取：主界面/其他设备新增/删除的记录（since 为服务端时钟水位）；
+     full=true 时从 0 全量对账（启动自愈 / 手动「同步」），服务端最多 300 条，一次能拉全 */
+  function pullClips(quiet, full) {
     if (!auth || !apiConfigured()) return Promise.resolve(null);
-    return apiFetch('/api/clip?since=' + clipSyncSince()).then(function (res) {
+    return apiFetch('/api/clip?since=' + (full ? 0 : clipSyncSince())).then(function (res) {
       if (res.status === 401) { auth = null; saveAuth(); return null; }
       return res.json().catch(function () { return null; }).then(function (r) {
         if (!res.ok || !r || !r.ok) return null;
@@ -713,7 +722,7 @@
     function put() {
       return apiFetch('/api/data', {
         method: 'PUT',
-        body: JSON.stringify({ data: Object.assign({}, data, { clipboards: [], clipTombstones: [], clipOutbox: [], clipDelOutbox: [] }), base: auth.lastSync || null })
+        body: JSON.stringify({ data: Object.assign({}, data, { clipboards: [], clipTombstones: [], clipOutbox: [], clipDelOutbox: [], clipSince: null }), base: auth.lastSync || null })
       }).then(function (res) {
         if (res.status === 401) { auth = null; saveAuth(); return { ok: false, error: '登录已失效，请到主界面重新登录' }; }
         return res.json().catch(function () { return {}; }).then(function (r) {
@@ -742,11 +751,13 @@
         if (r.data && (force || newer)) {
           /* 剪贴板已改为按条同步：整包覆盖只接管任务数据，本机剪贴板状态原样保留 */
           var localClips = (data.clipboards || []).slice();
+          var localSince = data.clipSince; /* 水位是本机状态：整包覆盖时保留，不从其他设备导入 */
           var localOutbox = (data.clipOutbox || []).slice();
           var localDelOutbox = (data.clipDelOutbox || []).slice();
           suppressSync = true;
           data = r.data;
           data.clipboards = localClips;
+          data.clipSince = localSince;
           data.clipTombstones = [];
           data.clipOutbox = localOutbox;
           data.clipDelOutbox = localDelOutbox;
@@ -988,7 +999,7 @@
       if (!auth || !apiConfigured()) { toast('请先到主界面登录账号'); return; }
       syncBtn.disabled = true;
       flushClipSync(); /* 先把本机待同步的推上去 */
-      pullClips(true).then(function (r) {
+      pullClips(true, true).then(function (r) {
         toast(r && r.ok ? (r.changed ? '已同步最新记录' : '已是最新') : '同步失败，请检查网络');
         render();
       });
@@ -1200,7 +1211,7 @@
   if (auth && apiConfigured()) {
     clipMigrateIfNeeded(); /* 升级后首次打开：本机剪贴板推上云端 */
     flushClipSync();
-    pullClips(true);
+    pullClips(true, true); /* 启动全量对账一次：自愈历史「列表与水位失配」丢的记录 */
   }
   connectRealtime(); /* 建立实时推送长连接（失败自动降级为轮询） */
 })();
