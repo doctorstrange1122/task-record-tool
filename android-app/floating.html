@@ -539,7 +539,7 @@
   function writeLocal() {
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch (e) {}
   }
-  /* 剪贴板按 id 求并集（冲突/拉取时避免丢记录），但墓碑标记的记录一律移除，最多保留 200 条 */
+  /* 剪贴板按 id 求并集（冲突/拉取时避免丢记录），但墓碑标记的记录一律移除，最多保留上限条数 */
   function mergeClipboards(a, b, tombSet) {
     var map = {};
     (b || []).forEach(function (c) { if (c && c.id) map[c.id] = c; });
@@ -550,6 +550,147 @@
       .map(function (k) { return map[k]; });
     out.sort(function (x, y) { return y.at - x.at; });
     return out.slice(0, CLIP_KEEP_MAX);
+  }
+
+  /* ================= 剪贴板按条同步（服务端 D1 逐条存储） =================
+     推送：本地 outbox 队列 → POST /api/clip/sync（批量 upsert + 删除，幂等可重试，失败不丢记录）
+     拉取：GET /api/clip?since= 按服务端时钟水位增量，主界面/其他设备的内容近实时可见
+     整包同步(/api/data)不再携带剪贴板字段 */
+  var CLIP_SYNC_KEY = 'taskRecordTool.clipSync.v1';
+  var CLIP_MIGRATED_KEY = 'taskRecordTool.clipMigrated.v2';
+  var clipSyncTimer = null;
+  var clipSyncing = false;
+
+  function clipSyncSince() {
+    try {
+      var s = JSON.parse(localStorage.getItem(CLIP_SYNC_KEY) || 'null');
+      if (s && auth && s.user === auth.username) return s.since || 0;
+    } catch (e) {}
+    return 0;
+  }
+  function clipSyncSaveSince(since) {
+    try { localStorage.setItem(CLIP_SYNC_KEY, JSON.stringify({ user: auth ? auth.username : null, since: since })); } catch (e) {}
+  }
+  function clipOutbox() { if (!Array.isArray(data.clipOutbox)) data.clipOutbox = []; return data.clipOutbox; }
+  function clipDelOutbox() { if (!Array.isArray(data.clipDelOutbox)) data.clipDelOutbox = []; return data.clipDelOutbox; }
+
+  function queueClipPush(id) {
+    var ob = clipOutbox(), exists = false, i;
+    for (i = 0; i < ob.length; i++) if (ob[i].id === id) { exists = true; break; }
+    if (!exists) ob.push({ id: id });
+    writeLocal();
+    scheduleClipSync(300);
+  }
+  function queueClipDelete(id) {
+    data.clipOutbox = clipOutbox().filter(function (x) { return x.id !== id; });
+    var del = clipDelOutbox();
+    if (del.indexOf(id) < 0) del.push(id);
+    writeLocal();
+    scheduleClipSync(300);
+  }
+
+  function scheduleClipSync(delay) {
+    if (!auth || !apiConfigured()) return;
+    if (clipSyncTimer) clearTimeout(clipSyncTimer);
+    clipSyncTimer = setTimeout(function () {
+      clipSyncTimer = null;
+      flushClipSync();
+    }, delay || 500);
+  }
+
+  /* 推送待同步队列：一次批量 upsert + 删除；失败保留队列稍后自动重试 */
+  function flushClipSync() {
+    if (!auth || !apiConfigured() || clipSyncing) return Promise.resolve(null);
+    var ob = clipOutbox(), del = clipDelOutbox();
+    if (!ob.length && !del.length) return Promise.resolve(null);
+    var records = [], skipIds = {}, i, j;
+    for (i = 0; i < ob.length && records.length < 300; i++) {
+      var c = null, list = data.clipboards || [];
+      for (j = 0; j < list.length; j++) if (list[j].id === ob[i].id) { c = list[j]; break; }
+      if (c && typeof c.text === 'string' && c.text.length && c.text.length <= 100000) {
+        records.push({ id: c.id, text: c.text });
+      } else {
+        skipIds[ob[i].id] = 1; /* 本地已不存在/已为空：不再推送 */
+      }
+    }
+    var deletes = del.slice(0, 300);
+    clipSyncing = true;
+    return apiFetch('/api/clip/sync', {
+      method: 'POST',
+      body: JSON.stringify({ records: records, deletes: deletes })
+    }).then(function (res) {
+      if (res.status === 401) { auth = null; saveAuth(); return { ok: false, error: '登录已失效，请到主界面重新登录' }; }
+      return res.json().catch(function () { return {}; }).then(function (r) {
+        if (res.ok && r && r.ok) {
+          data.clipOutbox = ob.filter(function (x) {
+            if (skipIds[x.id]) return false;
+            for (var k = 0; k < records.length; k++) if (records[k].id === x.id) return false;
+            return true;
+          });
+          data.clipDelOutbox = del.filter(function (id) {
+            for (var k = 0; k < deletes.length; k++) if (deletes[k] === id) return false;
+            return true;
+          });
+          writeLocal();
+          return { ok: true, sent: records.length + deletes.length };
+        }
+        return { ok: false, error: (r && r.error) || ('同步失败（HTTP ' + res.status + '）') };
+      });
+    }, function () { return { ok: false, error: '网络异常' }; }).then(function (r) {
+      clipSyncing = false;
+      if (r && r.ok && (data.clipOutbox.length || data.clipDelOutbox.length)) scheduleClipSync(800);
+      return r;
+    });
+  }
+
+  /* 增量拉取：主界面/其他设备新增/删除的记录（since 为服务端时钟水位） */
+  function pullClips(quiet) {
+    if (!auth || !apiConfigured()) return Promise.resolve(null);
+    return apiFetch('/api/clip?since=' + clipSyncSince()).then(function (res) {
+      if (res.status === 401) { auth = null; saveAuth(); return null; }
+      return res.json().catch(function () { return null; }).then(function (r) {
+        if (!res.ok || !r || !r.ok) return null;
+        var pulled = r.records || [], del = r.deleted || [], changed = false;
+        if (pulled.length) {
+          var map = {}, k;
+          (data.clipboards || []).forEach(function (c) { if (c && c.id) map[c.id] = c; });
+          pulled.forEach(function (c) {
+            if (c && c.id && typeof c.text === 'string') map[c.id] = { id: c.id, text: c.text, at: c.created_at };
+          });
+          var out = [];
+          for (k in map) if (Object.prototype.hasOwnProperty.call(map, k)) out.push(map[k]);
+          out.sort(function (a, b) { return (b.at || 0) - (a.at || 0); });
+          data.clipboards = out;
+          changed = true;
+        }
+        if (del.length) {
+          var gone = {}, before = (data.clipboards || []).length;
+          del.forEach(function (id) { gone[id] = 1; });
+          data.clipboards = (data.clipboards || []).filter(function (c) { return c && !gone[c.id]; });
+          data.clipOutbox = (data.clipOutbox || []).filter(function (x) { return !gone[x.id]; });
+          if ((data.clipboards || []).length !== before) changed = true;
+        }
+        clipSyncSaveSince(r.since || 0);
+        if (changed) { pruneClipboards(); writeLocal(); if (!quiet) render(); }
+        return { ok: true, changed: changed };
+      });
+    }, function () { return null; });
+  }
+
+  /* 存量迁移：升级到按条同步后，把本机已有记录推上云端（每账号只做一次） */
+  function clipMigrateIfNeeded() {
+    if (!auth) return;
+    var flag = null;
+    try { flag = localStorage.getItem(CLIP_MIGRATED_KEY); } catch (e) {}
+    if (flag === auth.username) return;
+    try { localStorage.setItem(CLIP_MIGRATED_KEY, auth.username); } catch (e) {}
+    var ob = clipOutbox();
+    (data.clipboards || []).forEach(function (c) {
+      var exists = ob.some(function (x) { return x.id === c.id; });
+      if (!exists && c && c.id) ob.push({ id: c.id });
+    });
+    writeLocal();
+    scheduleClipSync(600);
   }
   function pruneTombstones() {
     if (!Array.isArray(data.clipTombstones)) { data.clipTombstones = []; return false; }
@@ -565,15 +706,14 @@
     if (syncTimer) clearTimeout(syncTimer);
     syncTimer = setTimeout(function () { pushData(true); }, delay || 800);
   }
-  /* 提交同步：上传本地数据；务必带 base（否则服务端判定冲突 409 直接拒绝）。
-     若云端有新写入（409），先拉取并把本地剪贴板并入，再提交一次。 */
+  /* 提交同步：整包只同步任务数据（剪贴板已改为按条同步 /api/clip）；务必带 base（否则服务端判定冲突 409 直接拒绝）。
+     若云端有新写入（409），以云端为准覆盖任务数据（本机剪贴板状态由 pullData 保留），再提交一次。 */
   function pushData(quiet) {
     if (!auth || !apiConfigured()) return Promise.resolve({ ok: false, error: '未登录' });
-    var localClips = (data.clipboards || []).slice();
     function put() {
       return apiFetch('/api/data', {
         method: 'PUT',
-        body: JSON.stringify({ data: data, base: auth.lastSync || null })
+        body: JSON.stringify({ data: Object.assign({}, data, { clipboards: [], clipTombstones: [], clipOutbox: [], clipDelOutbox: [] }), base: auth.lastSync || null })
       }).then(function (res) {
         if (res.status === 401) { auth = null; saveAuth(); return { ok: false, error: '登录已失效，请到主界面重新登录' }; }
         return res.json().catch(function () { return {}; }).then(function (r) {
@@ -586,10 +726,6 @@
     return put().then(function (r) {
       if (!r.conflict) return r;
       return pullData(true, true).then(function () {
-        var tombSet = {};
-        (data.clipTombstones || []).forEach(function (t) { if (t.id) tombSet[t.id] = 1; });
-        data.clipboards = mergeClipboards(localClips, data.clipboards, tombSet);
-        writeLocal();
         return put();
       });
     }).catch(function () { return { ok: false, error: '网络异常，请检查网络' }; });
@@ -604,21 +740,16 @@
         var serverAt = r.updated_at || 0;
         var newer = serverAt > (auth.lastSync || 0);
         if (r.data && (force || newer)) {
+          /* 剪贴板已改为按条同步：整包覆盖只接管任务数据，本机剪贴板状态原样保留 */
           var localClips = (data.clipboards || []).slice();
-          var localTomb = (data.clipTombstones || []).slice();
+          var localOutbox = (data.clipOutbox || []).slice();
+          var localDelOutbox = (data.clipDelOutbox || []).slice();
           suppressSync = true;
           data = r.data;
-          if (!Array.isArray(data.clipboards)) data.clipboards = [];
-          if (!Array.isArray(data.clipTombstones)) data.clipTombstones = [];
-          /* 合并墓碑：本机已删除 + 云端已删除，取并集 */
-          var seen = {}, merged = [];
-          localTomb.concat(data.clipTombstones).forEach(function (t) {
-            if (t && t.id && !seen[t.id]) { seen[t.id] = 1; merged.push({ id: t.id, at: t.at || 0 }); }
-          });
-          data.clipTombstones = merged;
-          var tombSet = {};
-          merged.forEach(function (t) { if (t.id) tombSet[t.id] = 1; });
-          data.clipboards = mergeClipboards(localClips, data.clipboards, tombSet);
+          data.clipboards = localClips;
+          data.clipTombstones = [];
+          data.clipOutbox = localOutbox;
+          data.clipDelOutbox = localDelOutbox;
           pruneClipboards();
           if (newer) auth.lastSync = serverAt;
           saveAuth();
@@ -638,7 +769,7 @@
       if (res.status === 401) { auth = null; saveAuth(); return; }
       return res.json().then(function (r) {
         if (res.ok && r.updated_at && r.updated_at > (auth.lastSync || 0)) {
-          pullData(true);
+          pullData(true).then(function () { pullClips(true); });
         }
       });
     }).catch(function () { /* 离线静默 */ });
@@ -664,7 +795,10 @@
     rtWs.onmessage = function (ev) {
       try {
         var m = JSON.parse(ev.data || '{}');
-        if (m && m.type === 'changed') pullData(true).then(function () { render(); });
+        if (m && m.type === 'changed') {
+          pullData(true).then(function () { render(); });
+          pullClips(true).then(function () { render(); });
+        }
       } catch (e) {}
     };
     rtWs.onclose = function () {
@@ -829,16 +963,21 @@
       var text = Native.clipSnapshot().trim();
       if (!text) { toast('剪贴板为空或非文本内容'); return; }
       pruneClipboards();
-      data.clipboards.unshift({ id: genId(), text: text, at: Date.now() });
+      var rec = { id: genId(), text: text, at: Date.now() };
+      data.clipboards.unshift(rec);
       writeLocal(); /* 先落到本机记录 */
       clipPage = 0; /* 新增记录后回到第一页，方便立刻看到 */
       if (!auth || !apiConfigured()) { toast('已保存到记录（未登录，仅存本机）'); render(); return; }
       submitBtn.disabled = true;
       toast('已保存，正在提交…');
-      pushData(false).then(function (r) {
-        toast(r.ok ? '已保存并提交到云端' : (r.error || '提交失败'));
+      /* 按条推送：单条小包上传，失败进队列自动重试，内容不丢 */
+      queueClipPush(rec.id);
+      flushClipSync().then(function (r) {
+        if (!r) { toast('已保存，稍后自动同步'); render(); return; }
+        toast(r.ok ? '已保存并同步到云端' : ((r.error || '同步失败') + '，稍后自动重试'));
         render();
       });
+      pullClips(true);
     });
     actRow.appendChild(submitBtn);
     var syncBtn = document.createElement('button');
@@ -848,8 +987,9 @@
     syncBtn.addEventListener('click', function () {
       if (!auth || !apiConfigured()) { toast('请先到主界面登录账号'); return; }
       syncBtn.disabled = true;
-      pullData(false, true).then(function (r) {
-        toast(r.ok ? (r.updated ? '已同步最新记录' : '已是最新') : (r.error || '同步失败'));
+      flushClipSync(); /* 先把本机待同步的推上去 */
+      pullClips(true).then(function (r) {
+        toast(r && r.ok ? (r.changed ? '已同步最新记录' : '已是最新') : '同步失败，请检查网络');
         render();
       });
     });
@@ -1042,6 +1182,7 @@
       render();
       syncRemindersToNative(); /* 主界面可能改过提醒/周期：校准系统闹钟 */
       pollMeta(); /* 面板打开即探测一次云端是否有更新 */
+      if (auth && apiConfigured()) { flushClipSync(); pullClips(true); }
       connectRealtime(); /* 确保实时推送连接在线 */
     }
   });
@@ -1050,11 +1191,17 @@
   setInterval(function () {
     if (rtActive || document.hidden) return;
     pollMeta();
+    if (auth && ((data.clipOutbox || []).length || (data.clipDelOutbox || []).length)) flushClipSync(); /* 待同步队列重试 */
   }, 3000);
 
   render();
   syncRemindersToNative(); /* 面板打开即校准一次 */
   pollMeta(); /* 打开面板即探测一次 */
+  if (auth && apiConfigured()) {
+    clipMigrateIfNeeded(); /* 升级后首次打开：本机剪贴板推上云端 */
+    flushClipSync();
+    pullClips(true);
+  }
   connectRealtime(); /* 建立实时推送长连接（失败自动降级为轮询） */
 })();
 </script>
