@@ -1198,13 +1198,22 @@
     try { flag = localStorage.getItem(CLIP_MIGRATED_KEY); } catch (e) {}
     if (flag === auth.username) return;
     try { localStorage.setItem(CLIP_MIGRATED_KEY, auth.username); } catch (e) {}
-    var ob = clipOutbox();
-    (data.clipboards || []).forEach(function (c) {
-      var exists = ob.some(function (x) { return x.id === c.id; });
-      if (!exists && c && c.id) ob.push({ id: c.id });
-    });
-    save();
-    scheduleClipSync(600);
+    /* 先拉云端已有 id 集合，只推云端缺失的记录：
+       即使迁移被重复触发（标记丢失/多端同时迁移），也不会重推全量 */
+    apiFetch('/api/clip?since=0').then(function (res) {
+      if (res.status === 401) return;
+      return res.json().catch(function () { return null; }).then(function (r) {
+        var have = {};
+        if (res.ok && r && r.ok) (r.records || []).forEach(function (c) { if (c && c.id) have[c.id] = 1; });
+        var ob = clipOutbox();
+        (data.clipboards || []).forEach(function (c) {
+          var exists = ob.some(function (x) { return x.id === c.id; });
+          if (!exists && c && c.id && !have[c.id]) ob.push({ id: c.id });
+        });
+        save();
+        scheduleClipSync(600);
+      });
+    }).catch(function () { /* 拉取失败则放弃本次迁移，下次启动再试 */ });
   }
 
   function pad2(n) { return (n < 10 ? '0' : '') + n; }
