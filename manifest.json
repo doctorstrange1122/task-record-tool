@@ -1,7 +1,7 @@
 {
   "id": "/doctorstrange1122/task-record-tool/",
-  "name": "任务管理",
-  "short_name": "任务管理",
+  "name": "农场肥料铺",
+  "short_name": "农场肥料铺",
   "description": "多账号任务打卡与周期次数统计工具",
   "start_url": "./index.html",
   "scope": "./",
